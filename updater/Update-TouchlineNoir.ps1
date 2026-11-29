@@ -14,6 +14,10 @@
      Windows 알림을 띄웁니다. FM이 실행 중일 때는 알리지 않습니다.
   5. 게임 안 알림(선택, BepInEx 플러그인): 게임 안 카드의 '업데이트하기'로 열리면 묻지 않고 새 버전을
      미리 받아 두고, FM이 꺼지면 바로(0.25초 안) 설치를 시작합니다. 진행 상황은 게임 안 카드에 보입니다.
+  6. 누아르 플러그인(선택, BepInEx): 여행 장면 · 게임 안 업데이트 알림 플러그인이 설치돼 있으면 그 플러그인도
+     최신 공개판으로 맞춥니다. 바뀐 플러그인 파일만 받아 확인하고, 이 게임의 FM이 꺼진 뒤 하나씩 바꿉니다.
+     바꾼 파일의 이전 판은 BepInEx\TouchlineNoir-previous\updater-<시각>에 보관합니다(최근 한 번).
+     설치돼 있지 않은 플러그인은 새로 깔지 않습니다(플러그인 설치는 릴리스 ZIP의 PLUGINS 폴더).
 
   사용: Update-TouchlineNoir.cmd 를 두 번 클릭합니다.
   옵션: -CheckOnly        확인만 하고 끝냅니다.
@@ -42,7 +46,7 @@ Set-StrictMode -Version Latest
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 $OutputEncoding = [Console]::OutputEncoding
 
-$UpdaterVersion = 5
+$UpdaterVersion = 6
 $DefaultManifestUrl = 'https://github.com/touchline-noir/touchline-noir-skin/releases/latest/download/noir-update.json'
 $DefaultCacheRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'TouchlineNoir'
 # BEGIN TRUSTED KEYS (key id = first 16 hex digits of SHA-256 of the RSA modulus)
@@ -61,6 +65,8 @@ $AppId = 'TouchlineNoir.SkinUpdater'
 $ProtocolName = 'touchline-noir-update'
 $ReleasePage = 'https://github.com/touchline-noir/touchline-noir-skin/releases/latest'
 $RemindAfterHours = 72
+$PluginLabels = @{ 'TouchlineNoir.Travel' = '여행 장면'; 'TouchlineNoir.UpdateNotice' = '게임 안 업데이트 알림' }
+$PluginBackupMarker = '.touchline-noir-updater-backup'
 # System folders come from the OS, not from environment variables a user-level setting could redirect.
 $SystemDirectory = [Environment]::SystemDirectory
 $PowerShellExe = Join-Path $SystemDirectory 'WindowsPowerShell\v1.0\powershell.exe'
@@ -86,6 +92,7 @@ $script:ProgressShown = [DateTime]::MinValue
 $script:ProgressFiles = 0
 $script:ProgressFileTotal = 0
 $script:AutoClose = $false
+$script:PluginBackupSaved = 0
 
 function Say([string]$Text) { Write-Host $Text }
 function Note([string]$Text) { Write-Host $Text -ForegroundColor DarkGray }
@@ -471,6 +478,267 @@ function Wait-FmExit {
                 Start-Sleep -Milliseconds 100
             }
         } finally { foreach ($process in $list) { $process.Dispose() } }
+    }
+}
+
+function Get-GameFmProcesses([string]$Game) {
+    # fm.exe processes of THIS game folder (one whose path cannot be read counts as this one) - the plugin installer's rule.
+    $exe = [IO.Path]::GetFullPath((Join-Path $Game 'fm.exe'))
+    $mine = New-Object 'Collections.Generic.List[Diagnostics.Process]'
+    foreach ($process in [Diagnostics.Process]::GetProcessesByName('fm')) {
+        $path = $null
+        try { $path = $process.MainModule.FileName } catch { $path = $null }
+        if (-not $path -or [IO.Path]::GetFullPath($path) -ieq $exe) { $mine.Add($process) } else { $process.Dispose() }
+    }
+    return ,$mine
+}
+function Test-GameFmRunning([string]$Game) {
+    $list = Get-GameFmProcesses $Game
+    try { return ($list.Count -gt 0) } finally { foreach ($process in $list) { $process.Dispose() } }
+}
+function Wait-GameFmExit([string]$Game) {
+    # Wait-FmExit for one game folder (plugin files of this game may change while another FM27 installation runs).
+    $ended = $null
+    while ($true) {
+        $list = Get-GameFmProcesses $Game
+        try {
+            if ($list.Count -eq 0) { return }
+            $live = @($list | Where-Object { $exited = $false; try { $exited = $_.HasExited } catch { $exited = $false }; -not $exited })
+            if ($live.Count -gt 0) {
+                $ended = $null
+                try { [void]$live[0].WaitForExit(250) } catch { Start-Sleep -Milliseconds 250 }
+            } else {
+                if ($null -eq $ended) { $ended = [Diagnostics.Stopwatch]::StartNew() }
+                if ($ended.ElapsedMilliseconds -ge 5000) { return }
+                Start-Sleep -Milliseconds 100
+            }
+        } finally { foreach ($process in $list) { $process.Dispose() } }
+    }
+}
+
+# ---- Touchline Noir plugins (optional BepInEx plugins: Travel scene, in-game update notice) ----
+function Get-PluginLabel([string]$Name) {
+    if ($PluginLabels.ContainsKey($Name)) { return $PluginLabels[$Name] }
+    return $Name
+}
+function Assert-PlainFolders([string]$Root, [string]$Path) {
+    # Every existing folder from the parent of $Path up to $Root must be a plain folder: a link (junction) there would send writes elsewhere.
+    $top = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $cursor = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
+    if (-not ($cursor + '\').StartsWith($top + '\', [StringComparison]::OrdinalIgnoreCase)) { throw ('플러그인 폴더 밖의 경로입니다: ' + $Path) }
+    while ($true) {
+        if (Test-ReparsePoint $cursor) { throw ('플러그인 폴더 안에 링크가 있어 멈춥니다: ' + $cursor) }
+        if ($cursor.Length -le $top.Length) { break }
+        $cursor = [IO.Path]::GetDirectoryName($cursor)
+    }
+}
+function Get-PluginPlan($Client, $Manifest, [string]$Game) {
+    # The Touchline Noir plugin folders that are installed follow the release: only changed or missing files are fetched, and nothing
+    # is added for a plugin that is not installed (BepInEx and the plugins stay the player's choice). The file list is its own file,
+    # pinned by size and SHA-256 in the signed manifest (the in-game notice reads the manifest itself with a 1 MiB cap).
+    $info = Get-Prop $Manifest 'plugins'
+    if ($null -eq $info) { return $null }
+    $bep = Join-Path $Game 'BepInEx'
+    $pluginsDir = Join-Path $bep 'plugins'
+    if (-not (Test-Path -LiteralPath $pluginsDir -PathType Container)) { return $null }
+    $versionsInfo = Get-Prop $info 'versions'
+    if ($null -eq $versionsInfo) { throw '업데이트 정보 형식이 올바르지 않습니다: plugins' }
+    $versions = @{}
+    $installed = @()
+    foreach ($property in @($versionsInfo.PSObject.Properties)) {
+        if ($property.Name -cnotmatch '^TouchlineNoir\.[A-Za-z][A-Za-z0-9]*\z' -or -not ($property.Value -is [string]) -or $property.Value -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') {
+            throw '업데이트 정보 형식이 올바르지 않습니다: plugins'
+        }
+        $versions[$property.Name] = $property.Value
+        if (Test-Path -LiteralPath (Join-Path $pluginsDir $property.Name) -PathType Container) { $installed += $property.Name }
+    }
+    if ($installed.Count -eq 0) { return $null }
+    if ((Test-ReparsePoint $bep) -or (Test-ReparsePoint $pluginsDir)) { Warn 'BepInEx 폴더가 링크라 누아르 플러그인은 그대로 둡니다.'; return $null }
+    foreach ($name in $installed) {
+        if (Test-ReparsePoint (Join-Path $pluginsDir $name)) { Warn ('플러그인 폴더가 링크라 누아르 플러그인은 그대로 둡니다: ' + $name); return $null }
+    }
+    $listEntry = Get-Entry (Get-Prop $info 'list') 'plugins'
+    if ($listEntry.Size -gt 4MB) { throw '업데이트 정보 형식이 올바르지 않습니다: plugins list' }
+    $stageBase = Join-Path $CacheRoot 'plugins'
+    if (Test-ReparsePoint $stageBase) { Remove-TreeSafely $stageBase }
+    $stageRoot = Join-Path $stageBase $listEntry.Sha256.Substring(0, 16)
+    if (Test-ReparsePoint $stageRoot) { Remove-TreeSafely $stageRoot }
+    Ensure-Directory $stageRoot
+    $marker = Join-Path $stageRoot $CacheMarker
+    if (-not (Test-Path -LiteralPath $marker)) { [IO.File]::WriteAllText($marker, 'plugins') }
+    $listPath = Join-Path $stageRoot 'noir-plugins.json'
+    if (-not (Test-FileMatch $listPath $listEntry.Sha256 $listEntry.Size)) { Save-VerifiedDownload $Client $listEntry $listPath 'noir-plugins.json' }
+    $listBytes = [IO.File]::ReadAllBytes($listPath)
+    if ((Get-BytesSha256 $listBytes) -cne $listEntry.Sha256) { throw '플러그인 목록의 확인 값이 다릅니다.' }
+    $list = (New-Object Text.UTF8Encoding($false, $true)).GetString($listBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
+    if ((Get-Prop $list 'schema') -ne 1 -or (Get-Prop $list 'product') -cne 'touchline-noir-plugins') { throw '업데이트 정보 형식이 올바르지 않습니다: plugins list' }
+    $package = Get-Text $list 'package' '^[A-Za-z0-9][A-Za-z0-9 .-]{0,79}\z'
+    $names = @($versions.Keys)
+    $steps = New-Object 'Collections.Generic.List[object]'
+    $seen = @{}
+    $counts = @{}
+    foreach ($name in $installed) { $counts[$name] = 0 }
+    Say ('누아르 플러그인 파일을 확인하는 중... (' + (($installed | ForEach-Object { Get-PluginLabel $_ }) -join ' · ') + ', 경기장 그림까지 1분쯤 걸릴 수 있습니다)')
+    foreach ($item in @(Get-Prop $list 'files')) {
+        $entry = Get-Entry $item 'plugins'
+        $slash = $entry.Path.IndexOf('/')
+        $top = $(if ($slash -gt 0) { $entry.Path.Substring(0, $slash) } else { '' })
+        if ($names -cnotcontains $top) { throw '업데이트 정보 형식이 올바르지 않습니다: plugins path' }
+        $key = $entry.Path.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { throw '업데이트 정보에 같은 파일이 두 번 있습니다.' }
+        $seen[$key] = $true
+        if ($installed -cnotcontains $top) { continue }
+        $target = Join-Path $pluginsDir $entry.Local
+        if (Test-Path -LiteralPath $target -PathType Container) { throw ('플러그인 파일 자리에 폴더가 있습니다: ' + $entry.Path) }
+        $state = 'same'
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { $state = 'missing' }
+        elseif (Test-ReparsePoint $target) { throw ('플러그인 파일이 링크입니다: ' + $entry.Path) }
+        elseif (-not (Test-FileMatch $target $entry.Sha256 $entry.Size)) { $state = 'changed' }
+        if ($state -cne 'same') { $counts[$top]++ }
+        $steps.Add([pscustomobject]@{ Entry = $entry; Plugin = $top; Target = $target; Staged = (Join-Path (Join-Path $stageRoot 'files') $entry.Local); State = $state })
+    }
+    foreach ($name in $installed) {
+        if (@($steps | Where-Object { $_.Plugin -ceq $name }).Count -eq 0) { throw ('업데이트 정보에 플러그인 파일이 없습니다: ' + $name) }
+    }
+    $changing = @($steps | Where-Object { $_.State -cne 'same' })
+    $downloads = @()
+    $downloadBytes = 0L
+    foreach ($step in $changing) {
+        if (-not (Test-FileMatch $step.Staged $step.Entry.Sha256 $step.Entry.Size)) { $downloads += $step; $downloadBytes += $step.Entry.Size }
+    }
+    $summary = (($installed | ForEach-Object { (Get-PluginLabel $_) + ' ' + $versions[$_] }) -join ' · ')
+    $detail = (($installed | ForEach-Object { (Get-PluginLabel $_) + ' ' + $versions[$_] + $(if ($counts[$_] -gt 0) { ' (바뀌는 파일 ' + $counts[$_] + '개)' } else { ' (그대로)' }) }) -join ' · ')
+    return [pscustomobject]@{ Installed = $installed; Versions = $versions; Package = $package; Steps = $steps.ToArray(); Changing = $changing;
+        Downloads = $downloads; DownloadBytes = $downloadBytes; StageRoot = $stageRoot; Summary = $summary; Detail = $detail; PluginsDir = $pluginsDir }
+}
+function Save-PluginFiles($Client, $Plan) {
+    $small = @()
+    foreach ($step in @($Plan.Downloads)) {
+        $parent = Split-Path -Parent $step.Staged
+        if (Test-ReparsePoint $parent) { Remove-TreeSafely $parent }
+        Ensure-Directory $parent
+        $item = [pscustomobject]@{ Entry = $step.Entry; Destination = $step.Staged }
+        if ($step.Entry.Size -le 4MB) { $small += $item }
+        else {
+            Save-VerifiedDownload $Client $step.Entry $step.Staged $step.Entry.Path
+            $script:ProgressBase += $step.Entry.Size
+            $script:ProgressFiles++
+            Write-InGameProgress $script:ProgressBase -Force
+        }
+    }
+    Save-SmallDownloads $Client $small
+    foreach ($step in @($Plan.Changing)) {
+        Remove-TreeSafely ($step.Staged + '.partial')
+        if (-not (Test-FileMatch $step.Staged $step.Entry.Sha256 $step.Entry.Size)) { throw ('플러그인 파일 확인 실패: ' + $step.Entry.Path) }
+    }
+}
+function Install-PluginUpdate($Plan, [string]$Game, [string]$BuildId, [string]$SkinVersion) {
+    # FM of this game closed. Every staged file is re-checked and held (no writing, deleting or renaming) until all are in place; each
+    # changed file moves to the backup folder before its new copy (hashed while copying) goes in; any failure puts every touched file back.
+    $script:PluginBackupSaved = 0
+    $bep = Join-Path $Game 'BepInEx'
+    $pluginsDir = $Plan.PluginsDir
+    if ((Test-ReparsePoint $bep) -or (Test-ReparsePoint $pluginsDir)) { throw 'BepInEx 폴더가 링크라 플러그인을 바꾸지 않았습니다.' }
+    if (Test-GameFmRunning $Game) { throw 'FM이 실행 중이라 플러그인을 바꾸지 않았습니다.' }
+    $changing = @($Plan.Changing)
+    $need = 0L
+    foreach ($step in $changing) { $need += $step.Entry.Size }
+    $drive = New-Object IO.DriveInfo ([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Game)))
+    if ($drive.AvailableFreeSpace -lt ($need + 256MB)) { throw ('게임 드라이브 공간이 부족해 플러그인을 바꾸지 않았습니다: 필요 ' + (Format-Size ($need + 256MB)) + ', 남은 ' + (Format-Size $drive.AvailableFreeSpace)) }
+    $previous = Join-Path $bep 'TouchlineNoir-previous'
+    if (Test-ReparsePoint $previous) { throw 'BepInEx\TouchlineNoir-previous가 링크라 플러그인을 바꾸지 않았습니다.' }
+    $backupName = 'updater-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss')
+    $backup = Join-Path $previous $backupName
+    $leases = Lock-PackageFiles @($changing | ForEach-Object { [pscustomobject]@{ Destination = $_.Staged; Entry = $_.Entry } })
+    $done = New-Object 'Collections.Generic.List[object]'
+    $created = New-Object 'Collections.Generic.List[string]'
+    $hadPrevious = Test-Path -LiteralPath $previous
+    $current = ''
+    try {
+        foreach ($step in $changing) {
+            $current = $step.Entry.Path
+            Assert-PlainFolders $pluginsDir $step.Target
+            $parent = Split-Path -Parent $step.Target
+            $missing = @()
+            $probe = $parent
+            while ($probe -and -not (Test-Path -LiteralPath $probe)) { $missing += $probe; $probe = Split-Path -Parent $probe }
+            Ensure-Directory $parent
+            for ($m = $missing.Count - 1; $m -ge 0; $m--) { $created.Add($missing[$m]) }
+            Assert-PlainFolders $pluginsDir $step.Target
+            $kept = $null
+            if (Test-Path -LiteralPath $step.Target -PathType Leaf) {
+                if (-not (Test-Path -LiteralPath $backup)) {
+                    Ensure-Directory $backup
+                    [IO.File]::WriteAllText((Join-Path $backup $PluginBackupMarker), 'touchline-noir updater plugin backup')
+                }
+                $kept = Join-Path $backup $step.Entry.Local
+                Ensure-Directory (Split-Path -Parent $kept)
+                Assert-PlainFolders $backup $kept
+                [IO.File]::Move($step.Target, $kept)
+                $script:PluginBackupSaved++
+            }
+            $done.Add([pscustomobject]@{ Target = $step.Target; Kept = $kept })
+            Copy-Verified $step.Staged $step.Entry $step.Target
+        }
+        foreach ($step in $changing) {
+            $current = $step.Entry.Path
+            if (-not (Test-FileMatch $step.Target $step.Entry.Sha256 $step.Entry.Size)) { throw '바꾼 파일의 확인 값이 다릅니다.' }
+        }
+    } catch {
+        $failure = Get-ErrorText $_
+        $inner = $_.Exception
+        while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
+        if ($inner -is [IO.IOException] -and $inner.HResult -in @(-2147024864, -2147024863)) { $failure = '다른 프로그램(FM 등)이 이 파일을 쓰고 있습니다' }
+        elseif ($inner -is [UnauthorizedAccessException]) { $failure = '이 폴더에 쓸 권한이 없습니다 (' + $failure + ')' }
+        $restored = $true
+        for ($i = $done.Count - 1; $i -ge 0; $i--) {
+            $item = $done[$i]
+            try { Remove-TreeSafely ($item.Target + '.partial') } catch { }
+            try { if (Test-Path -LiteralPath $item.Target -PathType Leaf) { Remove-TreeSafely $item.Target } } catch { }
+            if ($item.Kept) { try { [IO.File]::Move($item.Kept, $item.Target) } catch { $restored = $false } }
+        }
+        # Folders made for new files go again (only when empty); the backup folder goes when every old file is back in place.
+        for ($i = $created.Count - 1; $i -ge 0; $i--) { try { [IO.Directory]::Delete($created[$i], $false) } catch { } }
+        if ($restored -and (Test-Path -LiteralPath $backup -PathType Container) -and -not (Test-ReparsePoint $backup)) {
+            if (@(Get-ChildItem -LiteralPath $backup -Recurse -File -Force | Where-Object { $_.Name -cne $PluginBackupMarker }).Count -eq 0) {
+                try { Remove-TreeSafely $backup } catch { }
+                if (-not $hadPrevious) { try { [IO.Directory]::Delete($previous, $false) } catch { } }
+            }
+        }
+        $script:PluginBackupSaved = 0
+        $where = $(if ($current) { ' (' + $current + ')' } else { '' })
+        if ($restored) { throw ('누아르 플러그인을 바꾸지 못해 원래대로 되돌렸습니다' + $where + ': ' + $failure) }
+        throw ('누아르 플러그인을 바꾸지 못했고, 원래 파일 일부는 ' + $backup + ' 에 있습니다' + $where + ': ' + $failure)
+    } finally {
+        foreach ($lease in $leases) { $lease.Dispose() }
+    }
+    # The same record the PLUGINS installer writes (BepInEx\TouchlineNoir-plugins.json).
+    $pluginVersions = [ordered]@{}
+    foreach ($name in $Plan.Installed) { $pluginVersions[$name] = $Plan.Versions[$name] }
+    $record = [ordered]@{ product = 'TOUCHLINE NOIR plugins'; package = $Plan.Package; installedUtc = [DateTime]::UtcNow.ToString('o'); game = $Game;
+        build = $BuildId; skin = $SkinVersion; files = @($Plan.Steps).Count; plugins = $pluginVersions; updater = $UpdaterVersion;
+        backup = $(if ($script:PluginBackupSaved -gt 0) { 'TouchlineNoir-previous\' + $backupName } else { $null }) }
+    try {
+        $recordPath = Join-Path $bep 'TouchlineNoir-plugins.json'
+        if (-not (Test-ReparsePoint $recordPath)) {
+            $temporary = $recordPath + '.tmp'
+            [IO.File]::WriteAllText($temporary, ($record | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($true)))
+            Remove-TreeSafely $recordPath
+            [IO.File]::Move($temporary, $recordPath)
+        }
+    } catch { Warn ('플러그인 기록 파일을 남기지 못했습니다: ' + (Get-ErrorText $_)) }
+    # Older updater backups go, the newest stays; staged copies are no longer needed.
+    if ($script:PluginBackupSaved -gt 0) {
+        foreach ($old in @(Get-ChildItem -LiteralPath $previous -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($old.Name -ceq $backupName -or $old.Name -cnotmatch '^updater-[0-9]{8}-[0-9]{6}\z') { continue }
+            if (($old.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            if (Test-Path -LiteralPath (Join-Path $old.FullName $PluginBackupMarker) -PathType Leaf) { try { Remove-TreeSafely $old.FullName } catch { } }
+        }
+    }
+    foreach ($old in @(Get-ChildItem -LiteralPath (Join-Path $CacheRoot 'plugins') -Directory -Force -ErrorAction SilentlyContinue)) {
+        if ((($old.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or (Test-Path -LiteralPath (Join-Path $old.FullName $CacheMarker) -PathType Leaf)) {
+            try { Remove-TreeSafely $old.FullName } catch { }
+        }
     }
 }
 
@@ -1111,8 +1379,21 @@ try {
         Stop-Updater 0
     }
 
-    if ($changing.Count -eq 0 -and -not $toolsOnly) {
+    # Touchline Noir plugins (optional): only for public skins (a newer test build keeps its plugins as well). A problem here never
+    # stops the skin update.
+    $pluginPlan = $null
+    if ($null -eq $installedCore -or $installedCore -le $latestCore) {
+        try { $pluginPlan = Get-PluginPlan $client $manifest $game } catch {
+            Warn ('누아르 플러그인 업데이트 정보를 확인하지 못해 플러그인은 그대로 둡니다: ' + (Get-ErrorText $_))
+            $pluginPlan = $null
+        }
+    }
+    $pluginChanging = $(if ($null -ne $pluginPlan) { @($pluginPlan.Changing).Count } else { 0 })
+    $skinNeeded = ($changing.Count -gt 0 -or $toolsOnly)
+
+    if (-not $skinNeeded -and $pluginChanging -eq 0) {
         Good ('이미 최신입니다: ' + $packageDisplay + ' (스킨 파일 ' + $bundles.Count + '개가 모두 같습니다)')
+        if ($null -ne $pluginPlan) { Good ('누아르 플러그인도 최신입니다: ' + $pluginPlan.Summary) }
         if ($null -ne $script:InGame) {
             Write-InGameStatus 'latest' ('이미 최신입니다: ' + $packageDisplay + '. 설치할 것이 없습니다.')
             $script:NoPause = $true
@@ -1128,7 +1409,7 @@ try {
     # Plan: reuse cached files, copy unchanged skin files from the game, download the rest.
     $plan = @()
     $downloadBytes = 0L
-    foreach ($entry in $entries) {
+    foreach ($entry in $(if ($skinNeeded) { $entries } else { @() })) {
         $destination = Join-Path $packageRoot $entry.Local
         $have = Test-FileMatch $destination $entry.Sha256 $entry.Size
         $localSource = $null
@@ -1141,12 +1422,22 @@ try {
         $plan += [pscustomobject]@{ Entry = $entry; Destination = $destination; Have = $have; LocalSource = $localSource }
     }
     $downloads = @($plan | Where-Object { -not $_.Have -and -not $_.LocalSource })
+    $pluginDownloadBytes = $(if ($pluginChanging -gt 0) { [long]$pluginPlan.DownloadBytes } else { 0L })
+    $pluginDownloadCount = $(if ($pluginChanging -gt 0) { @($pluginPlan.Downloads).Count } else { 0 })
 
     Say ''
-    Say ('새 버전: ' + $packageDisplay)
-    Say ('바뀌는 스킨 파일: ' + $changing.Count + '개 / ' + $bundles.Count + '개')
-    if ($toolsOnly) { Say '스킨 화면 파일은 그대로이고, 설치 도구와 안내 문서가 바뀌었습니다.' }
-    Say ('내려받을 크기: ' + (Format-Size $downloadBytes) + ' (파일 ' + $downloads.Count + '개)')
+    if ($skinNeeded) {
+        Say ('새 버전: ' + $packageDisplay)
+        Say ('바뀌는 스킨 파일: ' + $changing.Count + '개 / ' + $bundles.Count + '개')
+        if ($toolsOnly) { Say '스킨 화면 파일은 그대로이고, 설치 도구와 안내 문서가 바뀌었습니다.' }
+    } else {
+        Good ('스킨은 이미 최신입니다: ' + $packageDisplay + ' (스킨 파일 ' + $bundles.Count + '개가 모두 같습니다)')
+    }
+    if ($pluginChanging -gt 0) {
+        Say ('바뀌는 누아르 플러그인 파일: ' + $pluginChanging + '개 / ' + @($pluginPlan.Steps).Count + '개')
+        Say ('  ' + $pluginPlan.Detail)
+    }
+    Say ('내려받을 크기: ' + (Format-Size ($downloadBytes + $pluginDownloadBytes)) + ' (파일 ' + ($downloads.Count + $pluginDownloadCount) + '개)')
     $notes = @(Get-Prop $manifest 'notes_ko')
     if ($notes.Count -gt 0) {
         Say ''
@@ -1169,11 +1460,11 @@ try {
     }
 
     $script:InGameVersion = $packageDisplay
-    $script:ProgressTotal = $downloadBytes
+    $script:ProgressTotal = $downloadBytes + $pluginDownloadBytes
     $script:ProgressBase = 0L
     $script:ProgressFiles = 0
-    $script:ProgressFileTotal = $downloads.Count
-    if ($downloadBytes -gt 0) { Write-InGameStatus 'downloading' ('새 버전 ' + $packageDisplay + ' 받는 중: 0% (0 B / ' + (Format-Size $downloadBytes) + ', 파일 0/' + $downloads.Count + '). FM은 계속 써도 됩니다.') 0 }
+    $script:ProgressFileTotal = $downloads.Count + $pluginDownloadCount
+    if ($script:ProgressTotal -gt 0) { Write-InGameStatus 'downloading' ('새 버전 ' + $packageDisplay + ' 받는 중: 0% (0 B / ' + (Format-Size $script:ProgressTotal) + ', 파일 0/' + $script:ProgressFileTotal + '). FM은 계속 써도 됩니다.') 0 }
     else { Write-InGameStatus 'downloading' ('새 버전 ' + $packageDisplay + ' 준비 중...') }
     if ($null -ne $script:InGame) { Initialize-WindowHelper }
     $small = @()
@@ -1192,61 +1483,96 @@ try {
         }
     }
     Save-SmallDownloads $client $small
+    if ($pluginChanging -gt 0) { Save-PluginFiles $client $pluginPlan }
     $script:ProgressTotal = 0L
     foreach ($step in $plan) {
         Remove-TreeSafely ($step.Destination + '.partial')
         if (-not (Test-FileMatch $step.Destination $step.Entry.Sha256 $step.Entry.Size)) { throw ('패키지 파일 확인 실패: ' + $step.Entry.Path) }
     }
-    Good ('새 버전 패키지 준비 완료: ' + $packageRoot)
+    if ($skinNeeded) { Good ('새 버전 패키지 준비 완료: ' + $packageRoot) }
+    if ($pluginChanging -gt 0) { Good ('누아르 플러그인 파일 준비 완료: ' + $pluginPlan.Detail) }
     if ($PrepareOnly) {
-        Say '받아 두기만 했습니다 (-PrepareOnly). 위 폴더의 2-Install.cmd로 설치할 수 있습니다.'
+        if ($skinNeeded) { Say '받아 두기만 했습니다 (-PrepareOnly). 위 폴더의 2-Install.cmd로 설치할 수 있습니다.' }
+        else { Say '받아 두기만 했습니다 (-PrepareOnly). 게임 파일은 바꾸지 않았습니다.' }
         Stop-Updater 0
     }
 
-    if (Test-FmRunning) {
-        if ($null -ne $script:InGame) {
-            Initialize-WindowHelper
-            Write-InGameStatus 'ready' ('준비 완료: ' + $packageDisplay + '. 게임을 저장하고 FM을 종료하면 바로 설치합니다 (관리자 권한 확인 창에서 "예").') 100
+    if ($skinNeeded) {
+        if (Test-FmRunning) {
+            if ($null -ne $script:InGame) {
+                Initialize-WindowHelper
+                Write-InGameStatus 'ready' ('준비 완료: ' + $packageDisplay + '. 게임을 저장하고 FM을 종료하면 바로 설치합니다 (관리자 권한 확인 창에서 "예").') 100
+            }
+            Warn 'FM27이 실행 중입니다. FM을 종료하면 바로 설치를 시작합니다. (그만두려면 Ctrl+C)'
+            Wait-FmExit
+            Good 'FM27 종료 확인: 설치를 시작합니다.'
         }
-        Warn 'FM27이 실행 중입니다. FM을 종료하면 바로 설치를 시작합니다. (그만두려면 Ctrl+C)'
-        Wait-FmExit
-        Good 'FM27 종료 확인: 설치를 시작합니다.'
-    }
-    if ($null -ne $script:InGame) { Show-UpdaterWindow; Write-InGameStatus 'installing' ('설치 중: ' + $packageDisplay) }
+        if ($null -ne $script:InGame) { Show-UpdaterWindow; Write-InGameStatus 'installing' ('설치 중: ' + $packageDisplay) }
 
-    $launch = Join-Path $packageRoot 'Launch.ps1'
-    $leases = Lock-PackageFiles $plan
-    try {
-        Say ''
-        Say '설치 전 검사 (읽기만 함)...'
-        $checkCode = Invoke-Child $PowerShellExe @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launch, '-Action', 'Check', '-GamePath', $game, '-NonInteractive', '-NoPause')
-        if ($checkCode -ne 0) { throw '설치 전 검사에서 멈췄습니다. 위의 ERROR를 확인해 주세요. 게임 파일은 바꾸지 않았습니다.' }
-        Say ''
-        Say '설치합니다. 관리자 권한 확인 창(UAC)에서 "예"를 누르면 새 창에서 설치가 진행됩니다.'
-        $installCode = Invoke-Child $PowerShellExe @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launch, '-Action', 'Install', '-GamePath', $game, '-NoPause')
-    } finally {
-        foreach ($lease in $leases) { $lease.Dispose() }
-    }
-    if ($installCode -ne 0) { throw ('설치가 끝나지 않았습니다 (코드 ' + $installCode + '). 관리자 권한 확인 창에서 "아니요"를 눌렀거나 설치 창에 ERROR가 있습니다. 설치 도구는 실패하면 바꾼 파일을 되돌립니다.') }
+        $launch = Join-Path $packageRoot 'Launch.ps1'
+        $leases = Lock-PackageFiles $plan
+        try {
+            Say ''
+            Say '설치 전 검사 (읽기만 함)...'
+            $checkCode = Invoke-Child $PowerShellExe @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launch, '-Action', 'Check', '-GamePath', $game, '-NonInteractive', '-NoPause')
+            if ($checkCode -ne 0) { throw '설치 전 검사에서 멈췄습니다. 위의 ERROR를 확인해 주세요. 게임 파일은 바꾸지 않았습니다.' }
+            Say ''
+            Say '설치합니다. 관리자 권한 확인 창(UAC)에서 "예"를 누르면 새 창에서 설치가 진행됩니다.'
+            $installCode = Invoke-Child $PowerShellExe @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launch, '-Action', 'Install', '-GamePath', $game, '-NoPause')
+        } finally {
+            foreach ($lease in $leases) { $lease.Dispose() }
+        }
+        if ($installCode -ne 0) { throw ('설치가 끝나지 않았습니다 (코드 ' + $installCode + '). 관리자 권한 확인 창에서 "아니요"를 눌렀거나 설치 창에 ERROR가 있습니다. 설치 도구는 실패하면 바꾼 파일을 되돌립니다.') }
 
-    $left = @($bundles | Where-Object { (Get-FileSha256 $_.Target) -cne $_.Installed })
-    if ($left.Count -gt 0) { throw ('설치 후 확인에서 다른 파일이 있습니다: ' + (($left | ForEach-Object { $_.Name }) -join ', ')) }
-    $after = $null
-    try { $after = [IO.File]::ReadAllText($receiptPath, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $after = $null }
-    if ([string](Get-Prop $after 'Version') -cne $packageVersion -or [string](Get-Prop $after 'Action') -cne 'Install') {
-        throw '설치 후 확인에서 설치 기록이 새 버전을 가리키지 않습니다. 설치 창의 메시지를 확인해 주세요.'
+        $left = @($bundles | Where-Object { (Get-FileSha256 $_.Target) -cne $_.Installed })
+        if ($left.Count -gt 0) { throw ('설치 후 확인에서 다른 파일이 있습니다: ' + (($left | ForEach-Object { $_.Name }) -join ', ')) }
+        $after = $null
+        try { $after = [IO.File]::ReadAllText($receiptPath, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $after = $null }
+        if ([string](Get-Prop $after 'Version') -cne $packageVersion -or [string](Get-Prop $after 'Action') -cne 'Install') {
+            throw '설치 후 확인에서 설치 기록이 새 버전을 가리키지 않습니다. 설치 창의 메시지를 확인해 주세요.'
+        }
+    } else {
+        if (Test-GameFmRunning $game) {
+            if ($null -ne $script:InGame) {
+                Initialize-WindowHelper
+                Write-InGameStatus 'ready' ('준비 완료: 누아르 플러그인 ' + $pluginPlan.Summary + '. 게임을 저장하고 FM을 종료하면 바로 바꿉니다.') 100
+            }
+            Warn 'FM27이 실행 중입니다. FM을 종료하면 바로 플러그인을 바꿉니다. (그만두려면 Ctrl+C)'
+            Wait-GameFmExit $game
+            Good 'FM27 종료 확인: 플러그인을 바꿉니다.'
+        }
+        if ($null -ne $script:InGame) { Show-UpdaterWindow }
+    }
+    if ($pluginChanging -gt 0) {
+        if (Test-GameFmRunning $game) { Wait-GameFmExit $game }
+        Say ''
+        Say ('누아르 플러그인을 바꾸는 중... (' + $pluginPlan.Detail + ')')
+        Write-InGameStatus 'installing' ('누아르 플러그인 바꾸는 중: ' + $pluginPlan.Summary)
+        try { Install-PluginUpdate $pluginPlan $game $buildId $(if ($skinNeeded) { $packageVersion } else { $receiptVersion }) } catch {
+            if ($skinNeeded) { throw ('스킨은 ' + $packageDisplay + '(으)로 업데이트했지만, ' + (Get-ErrorText $_)) }
+            throw
+        }
+        Good ('누아르 플러그인 업데이트 완료: ' + $pluginPlan.Summary)
+        if ($script:PluginBackupSaved -gt 0) { Note ('  바꾼 파일 ' + $script:PluginBackupSaved + '개의 이전 판: ' + (Join-Path $game 'BepInEx\TouchlineNoir-previous') + ' (최근 한 번만 보관)') }
     }
     Say ''
-    Good ('업데이트 완료: ' + $packageDisplay)
-    Write-InGameStatus 'done' ('업데이트 완료: ' + $packageDisplay)
+    if ($skinNeeded) {
+        Good ('업데이트 완료: ' + $packageDisplay)
+        Write-InGameStatus 'done' ('업데이트 완료: ' + $packageDisplay)
+    } else {
+        Good ('업데이트 완료: 누아르 플러그인 ' + $pluginPlan.Summary)
+        Write-InGameStatus 'done' ('업데이트 완료: 누아르 플러그인 ' + $pluginPlan.Summary)
+    }
     if ($null -ne $script:InGame) { $script:AutoClose = $true }
-    Say ('이 버전의 설치 도구 폴더(되돌리기 3-Restore.cmd 포함): ' + $packageRoot)
+    if ($skinNeeded) {
+        Say ('이 버전의 설치 도구 폴더(되돌리기 3-Restore.cmd 포함): ' + $packageRoot)
 
-    foreach ($old in @(Get-ChildItem -LiteralPath $packagesRoot -Force)) {
-        if ($old.FullName -ieq $packageRoot) { continue }
-        if (($old.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Remove-TreeSafely $old.FullName; continue }
-        if ($old.PSIsContainer -and (Test-Path -LiteralPath (Join-Path $old.FullName $CacheMarker) -PathType Leaf)) {
-            try { Remove-TreeSafely $old.FullName } catch { }
+        foreach ($old in @(Get-ChildItem -LiteralPath $packagesRoot -Force)) {
+            if ($old.FullName -ieq $packageRoot) { continue }
+            if (($old.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Remove-TreeSafely $old.FullName; continue }
+            if ($old.PSIsContainer -and (Test-Path -LiteralPath (Join-Path $old.FullName $CacheMarker) -PathType Leaf)) {
+                try { Remove-TreeSafely $old.FullName } catch { }
+            }
         }
     }
     Invoke-NotifyOffer $game $chosen
