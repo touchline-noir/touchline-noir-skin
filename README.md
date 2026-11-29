@@ -1,7 +1,7 @@
 # 터치라인 누아르 스킨 (TOUCHLINE NOIR SKIN)
 
 Football Manager 27(Windows · Steam)용 비공식 스킨입니다. 어두운 **CLASSIC**과 밝은 **LIGHT** 두 테마가 있습니다.
-V6부터는 BepInEx를 쓰는 분을 위한 선택 플러그인(여행 장면 · 게임 안 업데이트 알림, V7.0.1부터 계약 화면 맞춤)도 함께 들어 있습니다.
+V6부터는 BepInEx를 쓰는 분을 위한 선택 플러그인 두 가지(여행 장면 · 게임 안 업데이트 알림)도 함께 들어 있습니다.
 
 ## 내려받기
 
@@ -27,8 +27,6 @@ FM27에 BepInEx 6 (IL2CPP)를 이미 쓰는 분만 설치할 수 있습니다. �
   원정 오는 장면과 이동 소리. V7.0.0부터는 새 커리어를 시작하거나 새 직장을 맡을 때 FM 창 안에서 취임식 영상이 나옵니다
   (클릭이나 키로 건너뛰기, 설정 `[Unveiling]`에서 끄기). 누아르 스킨이 설치된 게임 빌드에서만 켜집니다.
 - 게임 안 업데이트 알림(`TouchlineNoir.UpdateNotice`): 새 버전이 나오면 게임 안 알림 카드와 '업데이트하기' 버튼.
-- 계약 화면 맞춤(`TouchlineNoir.ContractFit`, V7.0.1부터): 넓은 화면에서 계약 협상 화면의 칸을 화면 너비에 맞게 키웁니다
-  (FM 크기보다 작게 하지 않고 최대 3배, 다른 화면은 그대로). 설정 `touchline.noir.contractfit.cfg`의 `Enabled = false`로 끕니다.
 
 설치: 두 ZIP을 게임 폴더 밖의 같은 새 폴더에 풀고 스킨을 먼저 설치 → FM 완전 종료 → `PLUGINS\1-Check-Plugins.cmd`
 → `PLUGINS\2-Install-Plugins.cmd`. 제거: `PLUGINS\3-Remove-Plugins.cmd`.
