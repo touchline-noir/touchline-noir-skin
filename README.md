@@ -3,6 +3,14 @@
 Football Manager 27(Windows · Steam)용 비공식 스킨입니다. 어두운 **CLASSIC**과 밝은 **LIGHT** 두 테마가 있습니다.
 V6부터는 BepInEx를 쓰는 분을 위한 선택 플러그인 두 가지(여행 장면 · 게임 안 업데이트 알림)도 함께 들어 있습니다.
 
+## V8.0.7 변경 사항
+
+- FM 27.2.1에서 임대 선수의 원소속팀과 임대팀을 두 줄로 나눠 구단명과 문장이 겹치던 부분을 조정했습니다. 스태프 개인 보고서의 본문 배치도 수정했습니다.
+- 수신함과 턴 진행 중 게임이 종료된 기록에 공통으로 나타난 링크 밑줄을 공용 스타일에서 제거했습니다. 다른 화면의 링크도 밑줄이 사라질 수 있습니다. 링크를 누르거나 마우스를 올렸을 때의 강조색은 유지했습니다.
+- 여행 장면 0.5.28은 FM의 기본 글꼴 설정을 우선합니다. 업데이트 알림 0.4.3은 현재 게임 빌드와 테마에 맞는 버전을 안내합니다.
+
+FM 27.2.1 실행 로그에서 클래식 스킨을 인식하고 두 플러그인을 불러온 것을 확인했습니다. 두 테마의 실제 화면, 종료 현상의 재발 여부와 경기 중 플러그인 동작은 아직 확인하지 못했습니다.
+
 ## 내려받기
 
 [최신 릴리스](https://github.com/touchline-noir/touchline-noir-skin/releases/latest)에서 받습니다.
@@ -16,7 +24,7 @@ V6부터는 BepInEx를 쓰는 분을 위한 선택 플러그인 두 가지(여�
 처음 설치: 본체 ZIP을 게임 폴더 밖의 일반 폴더(예: `C:\TouchlineNoir`)에 압축 해제 → FM 완전 종료 → 맨 위의
 `0-INSTALL-CLASSIC.cmd` 또는 `0-INSTALL-LIGHT.cmd`(V6.1.0부터 원터치 설치: 스킨, 그리고 BepInEx 6가 있으면 플러그인까지).
 스킨만 설치하려면 원하는 테마 폴더의 `1-Check.cmd` → FM 완전 종료 → `2-Install.cmd`.
-원래 화면으로 되돌리기: `3-Restore.cmd`.
+원래 화면으로 되돌릴 때는 **설치한 버전**의 테마 폴더에서 `3-Restore.cmd`를 실행하세요. 이전 버전의 복구 도구에는 새로 추가된 링크 스타일 파일이 빠져 있습니다.
 
 ## BepInEx 플러그인 (선택, V6부터)
 
@@ -40,6 +48,8 @@ FM27에 BepInEx 6 (IL2CPP)를 이미 쓰는 분만 설치할 수 있습니다. �
 `BepInEx\TouchlineNoir-previous\updater-<시각>`에 보관). 플러그인을 처음 설치할 때는 위 방법이나 원터치 설치를 씁니다.
 
 ## 업데이트
+
+FM 27.2.1로 올린 뒤 처음 업데이트할 때 테마를 물어보면 CLASSIC이나 LIGHT를 선택하세요. 설치된 누아르 플러그인만 갱신되며, 이미 설치한 경기장 그림은 그대로 사용할 수 있습니다. 업데이트 도구 v6은 지원하는 모든 게임 빌드에서 플러그인 목록을 공유합니다.
 
 1. `TOUCHLINE-NOIR-UPDATER.zip`을 한 번 받아 게임 폴더 밖에 압축 해제합니다.
 2. 새 버전이 나오면 `Update-TouchlineNoir.cmd`를 두 번 클릭합니다.
@@ -83,12 +93,19 @@ FM27에 BepInEx 6 (IL2CPP)를 이미 쓰는 분만 설치할 수 있습니다. �
 
 ## 지원
 
-- Football Manager 27 · Windows x64 · Steam 빌드 27154886 (FM 27.2.0, V8.0.3부터). 예전 빌드 26797085(27.1.1)용 마지막 판은 V8.0.2,
-  26620374(27.1.0)용은 V6.0.1입니다.
+Football Manager 27 Windows x64에서 Steam 빌드에 맞춰 다음 스킨을 사용하세요.
+
+| FM 버전 | Steam 빌드 | 스킨 |
+| --- | --- | --- |
+| 27.2.1 | 27314995 | [V8.0.7](https://github.com/touchline-noir/touchline-noir-skin/releases/tag/v8.0.7) |
+| 27.2.0 | 27154886 | [V8.0.6](https://github.com/touchline-noir/touchline-noir-skin/releases/tag/v8.0.6) |
+| 27.1.1 | 26797085 | [V8.0.2](https://github.com/touchline-noir/touchline-noir-skin/releases/tag/v8.0.2) |
+| 27.1.0 | 26620374 | [V6.0.1](https://github.com/touchline-noir/touchline-noir-skin/releases/tag/v6.0.1) |
+
 - Game Pass · macOS · 다른 게임 빌드는 지원하지 않습니다. FM27이 업데이트되면 그 빌드용 스킨이 나올 때까지
   업데이트 도구는 아무것도 바꾸지 않습니다.
 - 추천 화면 비율 16:9, 정보 표시 크기는 2560×1440 · 1920×1080에서 '보통', 4K에서 '보통' 또는 '작게'.
-- 플러그인: BepInEx 6.0.0-be.791 (IL2CPP)에서 만들고 확인했습니다. 여행 장면의 지도는 유럽 · 영국 · 이탈리아만 있습니다.
+- 선택 플러그인 사용에는 BepInEx 6 (IL2CPP)가 필요합니다. 여행 장면의 지도는 유럽 · 영국 · 이탈리아만 있습니다.
 
 ## 권리 안내
 
